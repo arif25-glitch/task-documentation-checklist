@@ -18,6 +18,7 @@ A testing checklist with pass/fail verdicts and image evidence.
 - `share.py` — on-demand Cloudflare quick tunnel for read-only, single-list public links
 - `backup_db.py` — WAL-safe nightly SQLite backup with integrity check and retention
 - `deploy/` — systemd units and the environment file template
+- `integrations/hermes-skill/SKILL.md` — drop-in Hermes skill for driving the app from an agent
 - `data.db` — lists, items, attachments (lives outside the code dir; never committed)
 - `uploads/` — stored images, named by uuid, served at `/uploads/<file>` (never committed)
 
@@ -176,6 +177,116 @@ DELETE /api/lists/<id>
 POST   /api/clear-done                {list_id}          deletes passed items
 GET    /uploads/<file>
 ```
+
+## Agent integration
+
+The app is built to be driven by an agent, not only clicked by a human. Every action a
+person can take has a CLI command and an HTTP call, state comes back as one small JSON
+document, and evidence uploads record *who* produced them — so a reviewer can always tell
+an agent's verdict from their own.
+
+### Three ways in
+
+**1. CLI over SSH** — the simplest, and what Hermes uses:
+
+```sh
+ssh root@<vps> checklist lists
+ssh root@<vps> checklist add 6 "Expired token returns 401" --section "Auth"
+ssh root@<vps> checklist fail 42
+ssh root@<vps> checklist attach 42 /tmp/screenshot.png
+```
+
+`attach` is a thin HTTP client: the file is POSTed to the running server so it lands owned
+by the service user. Everything else writes SQLite directly. Run the CLI through the
+`setpriv` wrapper (see Deployment) or root-owned files will appear in the data directory
+and the service will lose the ability to overwrite them.
+
+**2. HTTP API** — for an agent that is not on the host. Base URL is
+`http://127.0.0.1:8090` locally, `http://<host>:8090` over the tailnet. Endpoints are listed
+under API above; `GET /api/state` is the whole world in one response.
+
+```sh
+# create, then verdict, then evidence
+curl -s -X POST http://127.0.0.1:8090/api/items \
+  -H 'Content-Type: application/json' \
+  -d '{"list_id":6,"text":"Expired token returns 401","section_id":3}'
+
+curl -s -X PATCH http://127.0.0.1:8090/api/items/42 \
+  -H 'Content-Type: application/json' -d '{"status":"pass"}'
+
+curl -s -X POST http://127.0.0.1:8090/api/items/42/attachments \
+  -H 'X-Filename: 401.png' -H 'X-Source: agent' \
+  --data-binary @401.png
+```
+
+`X-Source: agent` is what renders the **AGENT** badge next to the image. Omit it and the
+upload is attributed to the UI.
+
+**3. Direct SQLite** — don't. The schema is not an interface: positions, section ownership
+and attachment rows have invariants the API enforces and raw `INSERT`s do not.
+
+### Provenance and honesty
+
+The point of `pending` / `pass` / `fail` plus an image is that a verdict is *evidence*, not
+an opinion. An agent driving this should:
+
+- leave items `pending` until it has actually run the check — never pre-fill `pass`
+- attach a screenshot for anything it claims to have seen, so a human can audit without re-running
+- use `fail` with the observed behaviour in the item text, and put the expected behaviour in
+  the list or section name
+- prefer `checklist rm` over editing rows, and let finished work land in the archive
+  (`items.archived_at`) instead of deleting it — it stays searchable via `checklist archive -q`
+- treat the list id as a namespace: one list per test plan, one section per feature area
+
+### Hermes skill
+
+Drop this in `~/.hermes/skills/checklist/SKILL.md` and Hermes will load it whenever the
+task mentions the checklist:
+
+```markdown
+---
+name: checklist
+description: Record pass/fail verdicts with screenshot evidence in the checklist app.
+---
+
+The checklist app runs on the VPS at http://127.0.0.1:8090 (tailnet: http://hermes-vps:8090).
+Drive it with the `checklist` CLI over SSH; use the HTTP API only when the CLI cannot
+express the change.
+
+Workflow:
+1. `checklist lists` — find the list id for the plan you are testing.
+2. `checklist items <list>` — see pending items and their ids.
+3. Run the check. Capture a screenshot of the result.
+4. `checklist pass <id>` or `checklist fail <id>`, then `checklist attach <id> <png>`.
+5. Never mark an item pass without an attachment unless the check has no visual output.
+
+Rules:
+- Do not delete lists or items without being asked.
+- Do not edit data.db directly; the CLI and API are the interface.
+- Report the item ids you changed so the human can verify them in the UI.
+```
+
+### Worked example
+
+An agent asked to verify a migration checklist end to end:
+
+```sh
+checklist new-list "Sekubal Migration Testing"          # -> list 6
+checklist section-add 6 Auth Data Files                 # -> sections 3,4,5
+checklist add 6 "Expired token returns 401" -s Auth     # -> item 41
+checklist add 6 "Refresh token rotates" -s Auth         # -> item 42
+# ... run the checks, screenshot each result ...
+checklist pass 41 && checklist attach 41 401.png
+checklist fail 42 && checklist attach 42 refresh-stale.png
+checklist archive -q "refresh"                          # later: search finished work
+```
+
+### Keeping the UI in sync
+
+The frontend polls `GET /api/version` (a digest of the scoped state) every couple of
+seconds and refetches `/api/state` when it changes. An agent can write through the CLI or
+API while the page is open and the browser updates on its own — no reload, no websocket,
+no conflict handling needed.
 
 ## Tailscale
 
