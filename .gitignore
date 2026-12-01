@@ -1,0 +1,25 @@
+# live data - never commit
+data.db
+data.db-wal
+data.db-shm
+uploads/
+backups/
+share.json
+share.log
+legacy/
+*.db
+
+# secrets / host-specific
+TAILSCALE-LOGIN.txt
+tailscale-setup.html
+.env
+env
+
+# python
+__pycache__/
+*.pyc
+
+# editor / OS
+.DS_Store
+*.bak
+*.bak2

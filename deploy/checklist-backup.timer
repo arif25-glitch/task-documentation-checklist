@@ -1,0 +1,10 @@
+[Unit]
+Description=Nightly checklist DB backup
+
+[Timer]
+OnCalendar=*-*-* 00:30:00
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target

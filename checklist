@@ -1,0 +1,521 @@
+#!/usr/bin/env python3
+"""Command line access to the checklist app."""
+
+import argparse
+import json
+import mimetypes
+import os
+import sqlite3
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+BASE = os.path.dirname(os.path.realpath(__file__))
+DB_PATH = os.environ.get("CHECKLIST_DB") or os.path.join(BASE, "data.db")
+API = os.environ.get("CHECKLIST_API", "http://127.0.0.1:8090")
+GLYPH = {"pass": "✓", "fail": "✗", "pending": " "}
+
+
+def conn():
+    c = sqlite3.connect(DB_PATH, timeout=10)
+    c.row_factory = sqlite3.Row
+    c.execute("PRAGMA foreign_keys=ON")
+    return c
+
+
+def find_list(c, ref):
+    row = c.execute("SELECT id, name FROM lists WHERE name = ?", (ref,)).fetchone()
+    if row:
+        return row
+    if ref.isdigit():
+        row = c.execute("SELECT id, name FROM lists WHERE id = ?", (int(ref),)).fetchone()
+        if row:
+            return row
+    return None
+
+
+def cmd_lists(args):
+    c = conn()
+    for row in c.execute("SELECT id, name FROM lists ORDER BY position, id"):
+        total, passed, failed = c.execute(
+            "SELECT COUNT(*), "
+            "COALESCE(SUM(status = 'pass'), 0), "
+            "COALESCE(SUM(status = 'fail'), 0) "
+            "FROM items WHERE list_id = ?",
+            (row["id"],),
+        ).fetchone()
+        tail = f"{passed}/{total} passed"
+        if failed:
+            tail += f", {failed} failed"
+        print(f'[{row["id"]}] {row["name"]}  {tail}')
+    c.close()
+
+
+def cmd_items(args):
+    c = conn()
+    lists = (
+        [find_list(c, args.list)]
+        if args.list
+        else c.execute("SELECT id, name FROM lists ORDER BY position, id").fetchall()
+    )
+    for lst in lists:
+        if not lst:
+            print(f"no such list: {args.list}", file=sys.stderr)
+            c.close()
+            return 1
+        print(f'## {lst["name"]} [{lst["id"]}]')
+        sections = c.execute(
+            "SELECT id, name FROM sections WHERE list_id = ? ORDER BY position, id",
+            (lst["id"],),
+        ).fetchall()
+        rows = c.execute(
+            "SELECT id, text, status, section_id FROM items WHERE list_id = ? "
+            "ORDER BY position, id",
+            (lst["id"],),
+        ).fetchall()
+        if not rows:
+            print("  (empty)")
+
+        def show(r):
+            shots = c.execute(
+                "SELECT COUNT(*) FROM attachments WHERE item_id = ?", (r["id"],)
+            ).fetchone()[0]
+            extra = f"  [{shots} img]" if shots else ""
+            print(f'  {GLYPH[r["status"]]} [{r["id"]}] {r["text"]}{extra}')
+
+        if sections:
+            for s in sections:
+                print(f'  -- {s["name"]} [s{s["id"]}]')
+                for r in rows:
+                    if r["section_id"] == s["id"]:
+                        show(r)
+            loose = [r for r in rows if r["section_id"] is None]
+            if loose:
+                print("  -- Unsectioned")
+                for r in loose:
+                    show(r)
+        else:
+            for r in rows:
+                show(r)
+    c.close()
+    return 0
+
+
+def cmd_add(args):
+    text = " ".join(args.text).strip()
+    c = conn()
+    lst = find_list(c, args.list)
+    if not lst:
+        print(f"no such list: {args.list}", file=sys.stderr)
+        c.close()
+        return 1
+    section_id = None
+    if args.section:
+        ref = args.section
+        row = None
+        if str(ref).isdigit():
+            row = c.execute(
+                "SELECT id FROM sections WHERE id = ? AND list_id = ?",
+                (int(ref), lst["id"]),
+            ).fetchone()
+        if not row:
+            row = c.execute(
+                "SELECT id FROM sections WHERE name = ? AND list_id = ?",
+                (ref, lst["id"]),
+            ).fetchone()
+        if not row:
+            print(f"no such section in {lst['name']}: {ref}", file=sys.stderr)
+            c.close()
+            return 1
+        section_id = row["id"]
+    with c:
+        pos = c.execute(
+            "SELECT COALESCE(MAX(position), -1) + 1 FROM items WHERE list_id = ?",
+            (lst["id"],),
+        ).fetchone()[0]
+        cur = c.execute(
+            "INSERT INTO items (list_id, text, section_id, position) VALUES (?, ?, ?, ?)",
+            (lst["id"], text, section_id, pos),
+        )
+    print(f'added [{cur.lastrowid}] to {lst["name"]}')
+    c.close()
+    return 0
+
+
+def cmd_status(args, status):
+    c = conn()
+    with c:
+        cur = c.execute(
+            "UPDATE items SET status = ?, status_at = "
+            + ("NULL" if status == "pending" else "datetime('now')")
+            + " WHERE id = ?",
+            (status, args.id),
+        )
+    c.close()
+    if cur.rowcount == 0:
+        print(f"no item {args.id}", file=sys.stderr)
+        return 1
+    print(f'{status} [{args.id}]')
+    return 0
+
+
+def cmd_attach(args):
+    c = conn()
+    if not c.execute("SELECT 1 FROM items WHERE id = ?", (args.id,)).fetchone():
+        print(f"no item {args.id}", file=sys.stderr)
+        c.close()
+        return 1
+    c.close()
+
+    failures = 0
+    for path in args.files:
+        if not os.path.isfile(path):
+            print(f"not a file: {path}", file=sys.stderr)
+            failures += 1
+            continue
+        with open(path, "rb") as fh:
+            body = fh.read()
+        ctype = mimetypes.guess_type(path)[0] or "application/octet-stream"
+        req = urllib.request.Request(
+            f"{API}/api/items/{args.id}/attachments",
+            data=body,
+            method="POST",
+            headers={
+                "Content-Type": ctype,
+                "X-Filename": urllib.parse.quote(os.path.basename(path)),
+                "X-Source": "agent",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as res:
+                info = json.loads(res.read().decode())
+                print(f'attached {os.path.basename(path)} -> {info["url"]}')
+        except urllib.error.HTTPError as err:
+            print(f'{path}: {err.code} {err.read().decode()[:120]}', file=sys.stderr)
+            failures += 1
+        except urllib.error.URLError as err:
+            print(f"{path}: cannot reach {API} ({err.reason})", file=sys.stderr)
+            failures += 1
+    return 1 if failures else 0
+
+
+def cmd_detach(args):
+    c = conn()
+    row = c.execute("SELECT file FROM attachments WHERE id = ?", (args.id,)).fetchone()
+    if not row:
+        print(f"no attachment {args.id}", file=sys.stderr)
+        c.close()
+        return 1
+    with c:
+        c.execute("DELETE FROM attachments WHERE id = ?", (args.id,))
+    c.close()
+    try:
+        os.remove(os.path.join(BASE, "uploads", os.path.basename(row["file"])))
+    except OSError:
+        pass
+    print(f"removed attachment {args.id}")
+    return 0
+
+
+def cmd_rename_list(args):
+    name = " ".join(args.name).strip()
+    if not name:
+        print("name cannot be empty", file=sys.stderr)
+        return 1
+    c = conn()
+    with c:
+        cur = c.execute("UPDATE lists SET name = ? WHERE id = ?", (name, args.id))
+    c.close()
+    if cur.rowcount == 0:
+        print(f"no list {args.id}", file=sys.stderr)
+        return 1
+    print(f'list {args.id} renamed to "{name}"')
+    return 0
+
+
+def cmd_rm_item(args):
+    c = conn()
+    files = [
+        r["file"]
+        for r in c.execute("SELECT file FROM attachments WHERE item_id = ?", (args.id,))
+    ]
+    with c:
+        cur = c.execute("DELETE FROM items WHERE id = ?", (args.id,))
+    c.close()
+    if cur.rowcount == 0:
+        print(f"no item {args.id}", file=sys.stderr)
+        return 1
+    for f in files:
+        try:
+            os.remove(os.path.join(BASE, "uploads", os.path.basename(f)))
+        except OSError:
+            pass
+    print(f"deleted item {args.id}")
+    return 0
+
+
+def cmd_rm_list(args):
+    name = " ".join(args.name).strip()
+    c = conn()
+    lst = find_list(c, name)
+    if not lst:
+        print(f"no such list: {name}", file=sys.stderr)
+        c.close()
+        return 1
+    total = c.execute(
+        "SELECT COUNT(*) FROM items WHERE list_id = ?", (lst["id"],)
+    ).fetchone()[0]
+    with c:
+        c.execute("DELETE FROM lists WHERE id = ?", (lst["id"],))
+    c.close()
+    print(f'deleted list "{lst["name"]}" and {total} item(s)')
+    return 0
+
+
+def cmd_new_list(args):
+    name = " ".join(args.name).strip()
+    c = conn()
+    with c:
+        pos = c.execute("SELECT COALESCE(MAX(position), -1) + 1 FROM lists").fetchone()[0]
+        cur = c.execute("INSERT INTO lists (name, position) VALUES (?, ?)", (name, pos))
+    print(f'created [{cur.lastrowid}] {name}')
+    c.close()
+    return 0
+
+
+def find_section(c, ref):
+    row = None
+    if str(ref).isdigit():
+        row = c.execute("SELECT id, list_id, name FROM sections WHERE id = ?", (int(ref),)).fetchone()
+    if not row:
+        row = c.execute(
+            "SELECT id, list_id, name FROM sections WHERE name = ?", (ref,)
+        ).fetchone()
+    return row
+
+
+def cmd_sections(args):
+    c = conn()
+    lst = find_list(c, args.list) if args.list else None
+    if args.list and not lst:
+        print(f"no such list: {args.list}", file=sys.stderr)
+        c.close()
+        return 1
+    scope = [(lst["id"], lst["name"])] if lst else [
+        (r["id"], r["name"]) for r in c.execute("SELECT id, name FROM lists ORDER BY position, id")
+    ]
+    for list_id, list_name in scope:
+        print(f"## {list_name} [{list_id}]")
+        rows = c.execute(
+            "SELECT id, name FROM sections WHERE list_id = ? ORDER BY position, id",
+            (list_id,),
+        ).fetchall()
+        if not rows:
+            print("  (no sections)")
+        for s in rows:
+            total, passed, failed = c.execute(
+                "SELECT COUNT(*), COALESCE(SUM(status = 'pass'), 0), "
+                "COALESCE(SUM(status = 'fail'), 0) FROM items WHERE section_id = ?",
+                (s["id"],),
+            ).fetchone()
+            tail = f"{passed}/{total} passed"
+            if failed:
+                tail += f", {failed} failed"
+            print(f'  [s{s["id"]}] {s["name"]}  {tail}')
+        loose = c.execute(
+            "SELECT COUNT(*) FROM items WHERE list_id = ? AND section_id IS NULL",
+            (list_id,),
+        ).fetchone()[0]
+        if loose:
+            print(f"  (unsectioned: {loose} item(s))")
+    c.close()
+    return 0
+
+
+def cmd_section_add(args):
+    name = " ".join(args.name).strip()
+    if not name:
+        print("name cannot be empty", file=sys.stderr)
+        return 1
+    c = conn()
+    lst = find_list(c, args.list)
+    if not lst:
+        print(f"no such list: {args.list}", file=sys.stderr)
+        c.close()
+        return 1
+    with c:
+        pos = c.execute(
+            "SELECT COALESCE(MAX(position), -1) + 1 FROM sections WHERE list_id = ?",
+            (lst["id"],),
+        ).fetchone()[0]
+        cur = c.execute(
+            "INSERT INTO sections (list_id, name, position) VALUES (?, ?, ?)",
+            (lst["id"], name, pos),
+        )
+    print(f'created section [s{cur.lastrowid}] {name} in {lst["name"]}')
+    c.close()
+    return 0
+
+
+def cmd_section_rename(args):
+    name = " ".join(args.name).strip()
+    if not name:
+        print("name cannot be empty", file=sys.stderr)
+        return 1
+    c = conn()
+    sec = find_section(c, args.id)
+    if not sec:
+        print(f"no section {args.id}", file=sys.stderr)
+        c.close()
+        return 1
+    with c:
+        c.execute("UPDATE sections SET name = ? WHERE id = ?", (name, sec["id"]))
+    print(f'section [s{sec["id"]}] renamed to "{name}"')
+    c.close()
+    return 0
+
+
+def cmd_section_rm(args):
+    c = conn()
+    sec = find_section(c, args.id)
+    if not sec:
+        print(f"no section {args.id}", file=sys.stderr)
+        c.close()
+        return 1
+    with c:
+        c.execute("DELETE FROM sections WHERE id = ?", (sec["id"],))
+        c.execute("UPDATE items SET section_id = NULL WHERE section_id = ?", (sec["id"],))
+    print(f'deleted section "{sec["name"]}" (items kept)')
+    c.close()
+    return 0
+
+
+def cmd_archive(args):
+    c = conn()
+    sql = (
+        "SELECT i.id, i.text, i.status, i.archived_at, "
+        "l.name AS list_name, s.name AS section_name "
+        "FROM items i "
+        "JOIN lists l ON l.id = i.list_id "
+        "LEFT JOIN sections s ON s.id = i.section_id "
+        "WHERE i.archived_at IS NOT NULL"
+    )
+    params = []
+    if args.list:
+        row = find_list(c, args.list)
+        if not row:
+            print(f"no list matching {args.list!r}")
+            c.close()
+            return 2
+        sql += " AND i.list_id = ?"
+        params.append(row["id"])
+    if args.q:
+        sql += (
+            " AND (i.text LIKE ? OR COALESCE(i.note, '') LIKE ? "
+            "OR l.name LIKE ? OR COALESCE(s.name, '') LIKE ?)"
+        )
+        params.extend([f"%{args.q}%"] * 4)
+    sql += " ORDER BY i.archived_at DESC, i.id DESC LIMIT ?"
+    params.append(args.limit)
+    rows = c.execute(sql, params).fetchall()
+    c.close()
+    if args.json:
+        print(json.dumps([dict(r) for r in rows], indent=2))
+        return 0
+    if not rows:
+        tail = f" matching {args.q!r}" if args.q else ""
+        print(f"nothing archived{tail}")
+        return 0
+    for r in rows:
+        when = (r["archived_at"] or "")[:16].replace("T", " ")
+        meta = [r["list_name"], r["section_name"] or "No section", when]
+        print(r["text"])
+        print("   " + " \u00b7 ".join(meta))
+    n = len(rows)
+    print(f"\n{n} archived item{'' if n == 1 else 's'}")
+    return 0
+
+
+def main():
+    p = argparse.ArgumentParser(prog="checklist", description="Checklist app CLI")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("lists", help="list all lists").set_defaults(fn=cmd_lists)
+
+    it = sub.add_parser("items", help="show items")
+    it.add_argument("list", nargs="?")
+    it.set_defaults(fn=cmd_items)
+
+    ad = sub.add_parser("add", help="add an item")
+    ad.add_argument("list")
+    ad.add_argument("text", nargs="+")
+    ad.add_argument("--section", "-s", help="section id or name")
+    ad.set_defaults(fn=cmd_add)
+
+    for name, status, helptext in (
+        ("pass", "pass", "mark item passed"),
+        ("fail", "fail", "mark item failed"),
+        ("reset", "pending", "clear the verdict"),
+    ):
+        sp = sub.add_parser(name, help=helptext)
+        sp.add_argument("id", type=int)
+        sp.set_defaults(fn=lambda a, s=status: cmd_status(a, s))
+
+    at = sub.add_parser("attach", help="attach image evidence to an item")
+    at.add_argument("id", type=int)
+    at.add_argument("files", nargs="+")
+    at.set_defaults(fn=cmd_attach)
+
+    dt = sub.add_parser("detach", help="remove an attachment")
+    dt.add_argument("id", type=int)
+    dt.set_defaults(fn=cmd_detach)
+
+    rn = sub.add_parser("rename-list", help="rename a list by id")
+    rn.add_argument("id", type=int)
+    rn.add_argument("name", nargs="+")
+    rn.set_defaults(fn=cmd_rename_list)
+
+    rm = sub.add_parser("rm", help="delete an item")
+    rm.add_argument("id", type=int)
+    rm.set_defaults(fn=cmd_rm_item)
+
+    rl = sub.add_parser("rm-list", help="delete a list and its items")
+    rl.add_argument("name", nargs="+")
+    rl.set_defaults(fn=cmd_rm_list)
+
+    sc = sub.add_parser("sections", help="show sections of a list (or all)")
+    sc.add_argument("list", nargs="?")
+    sc.set_defaults(fn=cmd_sections)
+
+    sa = sub.add_parser("section-add", help="create a section in a list")
+    sa.add_argument("list")
+    sa.add_argument("name", nargs="+")
+    sa.set_defaults(fn=cmd_section_add)
+
+    sr = sub.add_parser("section-rename", help="rename a section")
+    sr.add_argument("id")
+    sr.add_argument("name", nargs="+")
+    sr.set_defaults(fn=cmd_section_rename)
+
+    sd = sub.add_parser("section-rm", help="delete a section (items are kept)")
+    sd.add_argument("id")
+    sd.set_defaults(fn=cmd_section_rm)
+
+    ar = sub.add_parser("archive", help="search archived (finished) items")
+    ar.add_argument("-q", "--q", help="search text and notes")
+    ar.add_argument("-l", "--list", help="limit to one list (name or id)")
+    ar.add_argument("--limit", type=int, default=50)
+    ar.add_argument("--json", action="store_true")
+    ar.set_defaults(fn=cmd_archive)
+
+    nl = sub.add_parser("new-list", help="create a list")
+    nl.add_argument("name", nargs="+")
+    nl.set_defaults(fn=cmd_new_list)
+
+    args = p.parse_args()
+    sys.exit(args.fn(args) or 0)
+
+
+if __name__ == "__main__":
+    main()

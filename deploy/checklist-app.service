@@ -1,0 +1,42 @@
+[Unit]
+Description=Checklist app (isolated, cloudflared share)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=checklist
+Group=checklist
+WorkingDirectory=/opt/checklist
+EnvironmentFile=/etc/checklist/env
+ExecStart=/usr/bin/python3 /opt/checklist/server.py
+Restart=always
+RestartSec=2
+TimeoutStopSec=10
+
+# isolation
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+RemoveIPC=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+ReadWritePaths=/var/lib/checklist
+UMask=0077
+MemoryMax=512M
+TasksMax=64
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target

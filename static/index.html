@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Checklist</title>
+    <link rel="stylesheet" href="/app.css">
+  </head>
+  <body>
+    <main class="shell">
+      <header class="head">
+        <h1>Checklist</h1>
+        <button id="theme" class="icon-btn" type="button" aria-label="Toggle theme">◐</button>
+      </header>
+
+      <nav id="tabs" class="tabs" aria-label="Lists"></nav>
+
+      <section class="panel">
+        <div class="bar">
+          <span id="progress" class="progress">No list</span>
+          <span class="bar-acts">
+            <a id="download-pdf" class="link-btn" href="#" download hidden>PDF</a>
+            <button id="archive-passed" class="link-btn" type="button" hidden>Archive passed</button>
+            <button id="share-btn" class="link-btn" type="button" hidden>Share</button>
+          </span>
+        </div>
+
+        <div id="filters" class="filters" hidden></div>
+
+        <form id="add-form" class="add" autocomplete="off">
+          <input id="new-item" type="text" maxlength="300" placeholder="Add an item" aria-label="New item">
+          <span id="add-in" class="add-in" hidden>in</span>
+          <select id="new-section-select" aria-label="Add to section" hidden></select>
+          <button class="primary" type="submit" disabled>Add</button>
+        </form>
+
+        <div id="sections" class="sections"></div>
+        <ul id="items" class="items"></ul>
+        <p id="empty" class="empty" hidden>Nothing here yet.</p>
+      </section>
+
+      <footer class="foot">
+        <span class="foot-actions">
+          <button id="new-list" class="link-btn" type="button">+ New list</button>
+          <button id="new-section" class="link-btn" type="button" hidden>+ New section</button>
+          <button id="from-kanban" class="link-btn" type="button" hidden>From Kanban</button>
+          <button id="archive-open" class="link-btn" type="button">Archive <span id="archive-count" class="count-pill" hidden></span></button>
+          <button id="delete-list" class="link-btn danger" type="button" hidden>Delete list</button>
+        </span>
+        <span class="hint"><kbd>/</kbd> focus · <kbd>Esc</kbd> blur</span>
+      </footer>
+    </main>
+
+    <div id="kanban" class="modal" hidden>
+      <div class="modal-box" role="dialog" aria-modal="true" aria-label="Link a kanban card">
+        <header class="modal-head">
+          <h2>Open kanban cards</h2>
+          <button id="kb-close" class="icon-btn" type="button" aria-label="Close">×</button>
+        </header>
+        <input id="kb-search" type="search" placeholder="Filter cards" aria-label="Filter cards">
+        <ul id="kb-list" class="kb-list"></ul>
+        <p id="kb-empty" class="empty" hidden>No open cards.</p>
+      </div>
+    </div>
+
+    <div id="archive" class="modal" hidden>
+      <div class="modal-box wide" role="dialog" aria-modal="true" aria-label="Archive">
+        <header class="modal-head">
+          <h2>Archive</h2>
+          <button id="ar-close" class="icon-btn" type="button" aria-label="Close">×</button>
+        </header>
+        <input id="ar-search" type="search" placeholder="Search archived items" aria-label="Search archive">
+        <ul id="ar-list" class="kb-list archive-list"></ul>
+        <p id="ar-empty" class="empty" hidden>Nothing archived yet.</p>
+        <footer class="modal-foot">
+          <span id="ar-count" class="hint"></span>
+          <button id="ar-restore-all" class="link-btn" type="button" hidden>Restore all shown</button>
+        </footer>
+      </div>
+    </div>
+
+    <div id="share" class="modal" hidden>
+      <div class="modal-box" role="dialog" aria-modal="true" aria-label="Share">
+        <header class="modal-head">
+          <h2>Public link</h2>
+          <button id="sh-close" class="icon-btn" type="button" aria-label="Close">×</button>
+        </header>
+        <p class="share-note">Read-only view through a Cloudflare tunnel. Anyone with the link can read the lists; nothing can be edited, added, or deleted.</p>
+        <div class="share-row">
+          <code id="sh-url" class="share-url" aria-label="Public URL"></code>
+          <button id="sh-copy" class="btn-quiet" type="button">Copy</button>
+        </div>
+        <p id="sh-scope" class="hint"></p>
+        <p id="sh-state" class="hint"></p>
+        <footer class="modal-foot end">
+          <button id="sh-stop" class="link-btn danger" type="button" hidden>Stop sharing</button>
+          <button id="sh-start" class="primary small" type="button">Create link</button>
+        </footer>
+      </div>
+    </div>
+
+    <div id="lightbox" class="lightbox" hidden>
+      <button id="lb-close" class="lb-close" type="button" aria-label="Close">×</button>
+      <img id="lb-img" alt="">
+      <div class="lb-bar">
+        <span id="lb-name" class="lb-name"></span>
+        <button id="lb-del" class="link-btn danger" type="button">Delete image</button>
+      </div>
+    </div>
+
+    <script src="/app.js"></script>
+  </body>
+</html>

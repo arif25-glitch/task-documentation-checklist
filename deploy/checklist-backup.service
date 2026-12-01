@@ -1,0 +1,15 @@
+[Unit]
+Description=Checklist DB nightly backup
+
+[Service]
+Type=oneshot
+User=checklist
+Group=checklist
+EnvironmentFile=/etc/checklist/env
+ExecStart=/usr/bin/python3 /opt/checklist/backup_db.py
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/checklist
+UMask=0077
